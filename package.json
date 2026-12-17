@@ -1,0 +1,12 @@
+{
+  "name": "specgraph",
+  "version": "0.1.0",
+  "type": "module",
+  "procs": {
+    "src": "src",
+    "label": "SpecGraph",
+    "icon": "ph-graph",
+    "optional": true,
+    "description": "Chapter-based knowledge graph over technical specifications (FHIR, OMOP, openEHR) grouped by realm, with BM25 search and provenance-linked LLM entity extraction."
+  }
+}

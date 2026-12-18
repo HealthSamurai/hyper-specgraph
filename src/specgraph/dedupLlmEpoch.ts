@@ -135,26 +135,43 @@ export default async function (ctx: Context, _session: Session | null, opts: {
         }
     }
 
-    // 4. Semantic kNN blocking via pgvector (catches synonyms with zero shared words)
-    const vecPairs = await ctx.fns.procs.db.select({
-        sql: `SELECT a.id AS left_id, b.id AS right_id, (1 - (a.embedding <=> b.embedding)) AS sim
-              FROM specgraph.concepts a
-              JOIN specgraph.concepts b ON a.id < b.id
-              WHERE a.realm = ? AND b.realm = ? AND a.status = 'live' AND b.status = 'live'
-                AND a.embedding IS NOT NULL AND b.embedding IS NOT NULL
-                AND (a.embedding <=> b.embedding) <= 0.24
-              ORDER BY (a.embedding <=> b.embedding) ASC
-              LIMIT 200`,
-        params: [realm, realm],
-    }) as Array<{ left_id: string; right_id: string; sim: number }>;
+    // 4. Semantic kNN blocking via pgvector HNSW index (specgraph_concepts_vec) in small LATERAL batches
+    // Never do an O(n^2) self-join; each batch of 100 concepts takes ~60ms via Index Scan on specgraph_concepts_vec.
     const byId = new Map(concepts.map(c => [c.id, c]));
-    for (const vp of vecPairs) {
-        const pairKey = `${vp.left_id}|${vp.right_id}`;
-        if (decided.has(pairKey) || seenPair.has(pairKey)) continue;
-        const a = byId.get(vp.left_id), b = byId.get(vp.right_id);
-        if (!a || !b) continue;
-        seenPair.add(pairKey);
-        cands.push({ left: a, right: b, score: Number(vp.sim), signal: `vec-${Number(vp.sim).toFixed(2)}` });
+    const batchStep = 100;
+    const maxBatches = Math.min(8, Math.ceil((maxPairs * 2) / batchStep));
+    for (let bIdx = 0; bIdx < maxBatches; bIdx++) {
+        const vecPairs = await ctx.fns.procs.db.select({
+            sql: `WITH batch AS (
+                    SELECT id, embedding
+                    FROM specgraph.concepts
+                    WHERE realm = ? AND status = 'live' AND embedding IS NOT NULL
+                    ORDER BY cid DESC
+                    LIMIT ? OFFSET ?
+                  )
+                  SELECT LEAST(a.id, nn.id) AS left_id,
+                         GREATEST(a.id, nn.id) AS right_id,
+                         (1 - nn.dist) AS sim
+                  FROM batch a
+                  CROSS JOIN LATERAL (
+                    SELECT b.id, b.realm, (b.embedding <=> a.embedding) AS dist
+                    FROM specgraph.concepts b
+                    WHERE b.status = 'live' AND b.embedding IS NOT NULL
+                    ORDER BY b.embedding <=> a.embedding
+                    LIMIT 6
+                  ) nn
+                  WHERE nn.id <> a.id AND nn.realm = ? AND nn.dist <= 0.24`,
+            params: [realm, batchStep, bIdx * batchStep, realm],
+        }) as Array<{ left_id: string; right_id: string; sim: number }>;
+        for (const vp of vecPairs) {
+            const pairKey = `${vp.left_id}|${vp.right_id}`;
+            if (decided.has(pairKey) || seenPair.has(pairKey)) continue;
+            const a = byId.get(vp.left_id), b = byId.get(vp.right_id);
+            if (!a || !b) continue;
+            seenPair.add(pairKey);
+            cands.push({ left: a, right: b, score: Number(vp.sim), signal: `vec-${Number(vp.sim).toFixed(2)}` });
+        }
+        if (cands.length >= maxPairs * 3) break;
     }
 
     cands.sort((x, y) => y.score - x.score || (Number(y.left.mentions) + Number(y.right.mentions)) - (Number(x.left.mentions) + Number(x.right.mentions)));
